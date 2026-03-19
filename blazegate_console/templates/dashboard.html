@@ -1,0 +1,480 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>BlazeGate Console</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="{{ url_for('static', filename='dashboard.css') }}">
+  </head>
+  <body data-gateway-state="{{ 'running' if snapshot.running else 'stopped' }}">
+    <div class="app-shell">
+      <header class="app-header">
+        <div class="app-title">
+          <h1>BlazeGate Console</h1>
+          <p>Monitor gateway status, clients, traffic, and configuration.</p>
+        </div>
+
+        <div class="app-header-side">
+          <section class="panel runtime-summary">
+            <div class="runtime-top">
+              <div class="runtime-status">
+                <span class="status-dot {{ 'is-live' if snapshot.running else 'is-idle' }}" id="status-beacon" aria-hidden="true"></span>
+                <strong id="control-status-label">{{ "Gateway running" if snapshot.running else "Gateway stopped" }}</strong>
+              </div>
+              <span class="status-badge {{ 'pill-live' if snapshot.running else 'pill-idle' }}" id="status-pill">
+                {{ "Running" if snapshot.running else "Stopped" }}
+              </span>
+            </div>
+
+            <dl class="runtime-list">
+              <div>
+                <dt>Mode</dt>
+                <dd id="stat-mode">{{ snapshot.mode_label }}</dd>
+              </div>
+              <div>
+                <dt>Gateway</dt>
+                <dd id="stat-gateway">{{ snapshot.gateway }}</dd>
+              </div>
+              <div>
+                <dt>Uptime</dt>
+                <dd id="stat-uptime">{{ snapshot.uptime_label }}</dd>
+              </div>
+              <div>
+                <dt>Leases</dt>
+                <dd id="telemetry-leases">{{ snapshot.lease_count }}</dd>
+              </div>
+            </dl>
+          </section>
+
+          <dl class="header-paths">
+            <div>
+              <dt>Config file</dt>
+              <dd>{{ config_path }}</dd>
+            </div>
+            <div>
+              <dt>Launch log</dt>
+              <dd>{{ snapshot.log_path }}</dd>
+            </div>
+          </dl>
+        </div>
+      </header>
+
+      {% with messages = get_flashed_messages(with_categories=true) %}
+        {% if messages %}
+          <section class="notice-stack" aria-label="Notifications">
+            {% for category, message in messages %}
+              <div class="notice notice-{{ category }}">{{ message }}</div>
+            {% endfor %}
+          </section>
+        {% endif %}
+      {% endwith %}
+
+      {% if snapshot.warnings %}
+        <section class="notice-stack" aria-label="Warnings">
+          {% for warning in snapshot.warnings %}
+            <div class="notice notice-warning">{{ warning }}</div>
+          {% endfor %}
+        </section>
+      {% endif %}
+
+      <nav class="view-tabs" role="tablist" aria-label="Console views">
+        <button
+          class="view-tab {{ 'is-active' if active_tab == 'dashboard' else '' }}"
+          id="tab-dashboard"
+          type="button"
+          role="tab"
+          aria-controls="panel-dashboard"
+          aria-selected="{{ 'true' if active_tab == 'dashboard' else 'false' }}"
+          data-tab-target="dashboard"
+        >
+          Operations
+        </button>
+        <button
+          class="view-tab {{ 'is-active' if active_tab == 'settings' else '' }}"
+          id="tab-settings"
+          type="button"
+          role="tab"
+          aria-controls="panel-settings"
+          aria-selected="{{ 'true' if active_tab == 'settings' else 'false' }}"
+          data-tab-target="settings"
+        >
+          Settings
+        </button>
+      </nav>
+
+      <section
+        class="view-panel {{ 'is-active' if active_tab == 'dashboard' else '' }}"
+        id="panel-dashboard"
+        role="tabpanel"
+        aria-labelledby="tab-dashboard"
+        data-tab-panel="dashboard"
+      >
+        <div class="dashboard-layout">
+          <div class="dashboard-main">
+            <article class="panel overview-panel">
+              <div class="panel-header">
+                <div>
+                  <h2>Overview</h2>
+                  <p class="panel-copy">Current service and network details.</p>
+                </div>
+                <span class="status-label {{ 'stat-chip-live' if snapshot.running else 'stat-chip-idle' }}" id="gateway-stat-chip">
+                  {{ "Running" if snapshot.running else "Stopped" }}
+                </span>
+              </div>
+
+              <dl class="overview-list">
+                <div>
+                  <dt>Status</dt>
+                  <dd id="stat-status">{{ "Running" if snapshot.running else "Stopped" }}</dd>
+                </div>
+                <div>
+                  <dt>PID</dt>
+                  <dd id="stat-pid">{{ snapshot.pid or "None" }}</dd>
+                </div>
+                <div>
+                  <dt>Connected clients</dt>
+                  <dd id="stat-connected">{{ snapshot.connected_count }}</dd>
+                </div>
+                <div>
+                  <dt>Known leases</dt>
+                  <dd id="stat-leases">{{ snapshot.lease_count }}</dd>
+                </div>
+                <div>
+                  <dt>Hotspot interface</dt>
+                  <dd id="stat-interface">{{ snapshot.interface }}</dd>
+                </div>
+                <div>
+                  <dt>Egress interface</dt>
+                  <dd id="stat-egress">{{ snapshot.egress_interface }}</dd>
+                </div>
+                <div>
+                  <dt>SSID</dt>
+                  <dd>{{ snapshot.ssid }}</dd>
+                </div>
+                <div>
+                  <dt>Config state</dt>
+                  <dd>{{ "Valid" if snapshot.config_valid else "Needs attention" }}</dd>
+                </div>
+              </dl>
+            </article>
+
+            <article class="panel clients-panel">
+              <div class="panel-header">
+                <div>
+                  <h2>Connected clients</h2>
+                  <p class="panel-copy">Updates every 5 seconds.</p>
+                </div>
+              </div>
+
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Client</th>
+                      <th>IP</th>
+                      <th>Status</th>
+                      <th>Signal</th>
+                      <th>RX</th>
+                      <th>TX</th>
+                      <th>Lease left</th>
+                    </tr>
+                  </thead>
+                  <tbody id="client-table-body">
+                    {% if snapshot.clients %}
+                      {% for client in snapshot.clients %}
+                        <tr>
+                          <td>
+                            <strong>{{ client.display_name }}</strong>
+                            <span class="table-sub">{{ client.mac }}</span>
+                          </td>
+                          <td>{{ client.ip or "Unknown" }}</td>
+                          <td>
+                            <span class="table-badge {{ 'table-badge-live' if client.connected else 'table-badge-idle' }}">
+                              {{ "Associated" if client.connected else "Lease only" }}
+                            </span>
+                          </td>
+                          <td>{{ client.signal_label }}</td>
+                          <td>{{ client.rx_label }}</td>
+                          <td>{{ client.tx_label }}</td>
+                          <td>{{ client.lease_remaining_label }}</td>
+                        </tr>
+                      {% endfor %}
+                    {% else %}
+                      <tr class="empty-row">
+                        <td colspan="7">No hotspot clients are visible yet.</td>
+                      </tr>
+                    {% endif %}
+                  </tbody>
+                </table>
+              </div>
+            </article>
+
+            <div class="panel-grid">
+              <article class="panel traffic-panel">
+                <div class="panel-header">
+                  <div>
+                    <h2>Traffic</h2>
+                    <p class="panel-copy">Interface byte counters.</p>
+                  </div>
+                </div>
+
+                <div class="traffic-grid">
+                  <section class="traffic-card">
+                    <h3>Hotspot interface</h3>
+                    <dl class="compact-list">
+                      <div>
+                        <dt>Name</dt>
+                        <dd id="traffic-ap-name">{{ snapshot.traffic.ap.interface }}</dd>
+                      </div>
+                      <div>
+                        <dt>Receive</dt>
+                        <dd id="traffic-ap-rx">{{ snapshot.traffic.ap.rx_label }}</dd>
+                      </div>
+                      <div>
+                        <dt>Transmit</dt>
+                        <dd id="traffic-ap-tx">{{ snapshot.traffic.ap.tx_label }}</dd>
+                      </div>
+                    </dl>
+                  </section>
+
+                  <section class="traffic-card">
+                    <h3>Egress interface</h3>
+                    <dl class="compact-list">
+                      <div>
+                        <dt>Name</dt>
+                        <dd id="traffic-egress-name">{{ snapshot.traffic.egress.interface }}</dd>
+                      </div>
+                      <div>
+                        <dt>Receive</dt>
+                        <dd id="traffic-egress-rx">{{ snapshot.traffic.egress.rx_label }}</dd>
+                      </div>
+                      <div>
+                        <dt>Transmit</dt>
+                        <dd id="traffic-egress-tx">{{ snapshot.traffic.egress.tx_label }}</dd>
+                      </div>
+                    </dl>
+                  </section>
+                </div>
+              </article>
+
+              <article class="panel log-panel">
+                <div class="panel-header">
+                  <div>
+                    <h2>Recent logs</h2>
+                    <p class="panel-copy">Most recent dashboard launch output.</p>
+                  </div>
+                </div>
+                <pre class="log-box" id="log-lines">{% if snapshot.logs %}{{ snapshot.logs | join('\n') }}{% else %}No dashboard launch log yet.{% endif %}</pre>
+              </article>
+
+              {% if check_lines %}
+                <article class="panel diagnostics-panel panel-full">
+                  <div class="panel-header">
+                    <div>
+                      <h2>Latest check result</h2>
+                      <p class="panel-copy">Output from the most recent diagnostics run.</p>
+                    </div>
+                  </div>
+                  <pre class="log-box">{{ check_lines | join('\n') }}</pre>
+                </article>
+              {% endif %}
+            </div>
+          </div>
+
+          <aside class="dashboard-side">
+            <article class="panel control-panel">
+              <div class="panel-header">
+                <div>
+                  <h2>Gateway controls</h2>
+                  <p class="panel-copy">Start, stop, or run a check.</p>
+                </div>
+              </div>
+
+              <dl class="compact-list">
+                <div>
+                  <dt>Runtime</dt>
+                  <dd id="control-runtime-state">{{ "Running" if snapshot.running else "Stopped" }}</dd>
+                </div>
+                <div>
+                  <dt>Mode</dt>
+                  <dd>{{ snapshot.mode_label }}</dd>
+                </div>
+              </dl>
+
+              <div class="button-grid">
+                <form method="post" action="{{ url_for('control', action='start') }}">
+                  <button class="button button-primary" type="submit">Start BlazeGate</button>
+                </form>
+                <form method="post" action="{{ url_for('control', action='stop') }}">
+                  <button class="button button-secondary" type="submit">Stop BlazeGate</button>
+                </form>
+                <form method="post" action="{{ url_for('control', action='check') }}">
+                  <button class="button button-ghost" type="submit">Run diagnostics</button>
+                </form>
+              </div>
+            </article>
+
+            <article class="panel topology-panel">
+              <div class="panel-header">
+                <div>
+                  <h2>Current topology</h2>
+                  <p class="panel-copy">Interfaces and addressing in use now.</p>
+                </div>
+              </div>
+
+              <dl class="compact-list">
+                <div>
+                  <dt>Gateway</dt>
+                  <dd>{{ snapshot.gateway }}</dd>
+                </div>
+                <div>
+                  <dt>Hotspot NIC</dt>
+                  <dd>{{ snapshot.interface }}</dd>
+                </div>
+                <div>
+                  <dt>Egress NIC</dt>
+                  <dd>{{ snapshot.egress_interface }}</dd>
+                </div>
+                <div>
+                  <dt>SSID</dt>
+                  <dd>{{ snapshot.ssid }}</dd>
+                </div>
+                <div>
+                  <dt>Known clients</dt>
+                  <dd>{{ snapshot.client_count }}</dd>
+                </div>
+                <div>
+                  <dt>Configuration</dt>
+                  <dd>{{ "Valid" if snapshot.config_valid else "Needs attention" }}</dd>
+                </div>
+              </dl>
+            </article>
+          </aside>
+        </div>
+      </section>
+
+      <section
+        class="view-panel {{ 'is-active' if active_tab == 'settings' else '' }}"
+        id="panel-settings"
+        role="tabpanel"
+        aria-labelledby="tab-settings"
+        data-tab-panel="settings"
+      >
+        <article class="panel config-panel">
+          <div class="config-top">
+            <div>
+              <h2>Settings</h2>
+              <p class="panel-copy">Changes are written directly to {{ config_path }}.</p>
+            </div>
+            <div class="config-health">
+              <span>Configuration</span>
+              <strong>{{ "Valid" if snapshot.config_valid else "Needs attention" }}</strong>
+            </div>
+          </div>
+
+          <form method="post" action="{{ url_for('save_config_route') }}" class="config-form">
+            <div class="config-sections">
+              {% for section in sections if not section.advanced %}
+                <section class="config-section">
+                  <div class="config-header">
+                    <h3>{{ section.title }}</h3>
+                    <p>{{ section.description }}</p>
+                  </div>
+                  <div class="field-grid">
+                    {% for field in section.fields %}
+                      <label class="field field-{{ field.kind }}">
+                        <span class="field-label">{{ field.label }}</span>
+                        {% if field.kind == "textarea" %}
+                          <textarea name="{{ section.key }}.{{ field.key }}" rows="3" placeholder="{{ field.placeholder }}">{{ form_values[section.key][field.key] }}</textarea>
+                        {% elif field.kind == "select" %}
+                          <select name="{{ section.key }}.{{ field.key }}">
+                            {% for option_value, option_label in field.options %}
+                              <option value="{{ option_value }}" {{ "selected" if form_values[section.key][field.key] == option_value else "" }}>{{ option_label }}</option>
+                            {% endfor %}
+                          </select>
+                        {% elif field.kind == "checkbox" %}
+                          <span class="toggle-row">
+                            <input type="checkbox" name="{{ section.key }}.{{ field.key }}" {{ "checked" if form_values[section.key][field.key] else "" }}>
+                            <span class="toggle-copy">{{ field.description or field.label }}</span>
+                          </span>
+                        {% else %}
+                          <input
+                            type="{{ field.kind }}"
+                            name="{{ section.key }}.{{ field.key }}"
+                            value="{{ form_values[section.key][field.key] }}"
+                            placeholder="{{ field.placeholder }}"
+                            {% if field.step %}step="{{ field.step }}"{% endif %}
+                          >
+                        {% endif %}
+                        {% if field.kind != "checkbox" and field.description %}
+                          <span class="field-help">{{ field.description }}</span>
+                        {% endif %}
+                      </label>
+                    {% endfor %}
+                  </div>
+                </section>
+              {% endfor %}
+            </div>
+
+            <details class="advanced-block">
+              <summary>Advanced settings</summary>
+              <div class="config-sections">
+                {% for section in sections if section.advanced %}
+                  <section class="config-section config-section-advanced">
+                    <div class="config-header">
+                      <h3>{{ section.title }}</h3>
+                      <p>{{ section.description }}</p>
+                    </div>
+                    <div class="field-grid">
+                      {% for field in section.fields %}
+                        <label class="field field-{{ field.kind }}">
+                          <span class="field-label">{{ field.label }}</span>
+                          {% if field.kind == "select" %}
+                            <select name="{{ section.key }}.{{ field.key }}">
+                              {% for option_value, option_label in field.options %}
+                                <option value="{{ option_value }}" {{ "selected" if form_values[section.key][field.key] == option_value else "" }}>{{ option_label }}</option>
+                              {% endfor %}
+                            </select>
+                          {% elif field.kind == "checkbox" %}
+                            <span class="toggle-row">
+                              <input type="checkbox" name="{{ section.key }}.{{ field.key }}" {{ "checked" if form_values[section.key][field.key] else "" }}>
+                              <span class="toggle-copy">{{ field.description or field.label }}</span>
+                            </span>
+                          {% else %}
+                            <input
+                              type="{{ field.kind }}"
+                              name="{{ section.key }}.{{ field.key }}"
+                              value="{{ form_values[section.key][field.key] }}"
+                              placeholder="{{ field.placeholder }}"
+                              {% if field.step %}step="{{ field.step }}"{% endif %}
+                            >
+                          {% endif %}
+                          {% if field.kind != "checkbox" and field.description %}
+                            <span class="field-help">{{ field.description }}</span>
+                          {% endif %}
+                        </label>
+                      {% endfor %}
+                    </div>
+                  </section>
+                {% endfor %}
+              </div>
+            </details>
+
+            <div class="form-actions">
+              <button class="button button-primary" type="submit">Save configuration</button>
+            </div>
+          </form>
+        </article>
+      </section>
+    </div>
+
+    <script>
+      window.__BLAZEGATE_INDEX_URL__ = {{ url_for('index') | tojson }};
+      window.__BLAZEGATE_SNAPSHOT__ = {{ snapshot | tojson }};
+    </script>
+    <script src="{{ url_for('static', filename='dashboard.js') }}"></script>
+  </body>
+</html>

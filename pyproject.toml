@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "blazegate"
+version = "0.1.0"
+description = "Hotspot to SOCKS gateway orchestrator"
+readme = "README.md"
+requires-python = ">=3.12"
+authors = [{ name = "OpenAI Codex" }]
+dependencies = ["Flask>=3.0,<4"]
+
+[project.scripts]
+blazegate = "blazegate.cli:main"
+blazegate-console = "blazegate_console.app:main"
+
+[tool.setuptools]
+include-package-data = true
+
+[tool.setuptools.packages.find]
+include = ["blazegate", "blazegate_console"]
+
+[tool.setuptools.package-data]
+blazegate_console = ["templates/*.html", "static/*.css", "static/*.js"]

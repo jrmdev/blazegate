@@ -1,0 +1,66 @@
+# BlazeGate sample configuration
+
+[ap]
+interface = "wlp3s0"
+address = "10.77.0.1/24"
+ssid = "BlazeGate"
+passphrase = "ChangeMe1234"
+channel = 6
+country_code = "AU"
+driver = "nl80211"
+hw_mode = "g"
+wmm_enabled = true
+
+[dhcp]
+range_start = "10.77.0.50"
+range_end = "10.77.0.150"
+lease_time = "12h"
+
+[network]
+egress_interface = "eth0"
+
+[dns]
+listen = "10.77.0.1"
+upstreams = ["1.1.1.1", "1.0.0.1"]
+enforce_redirect = true
+
+[shadowsocks]
+enabled = false
+server_host = ""
+server_port = 0
+password = ""
+method = ""
+local_port = 8000
+mode = "tcp_only"
+timeout = 300
+no_delay = true
+keep_alive = 15
+
+[dnstt]
+enabled = false
+transport = "udp"
+resolver = ""
+domain = ""
+pubkey_file = ""
+local_port = 1080
+utls = ""
+
+[paths]
+hostapd = "/usr/sbin/hostapd"
+dnsmasq = "/usr/sbin/dnsmasq"
+iptables = "/usr/sbin/iptables"
+ip = "/usr/sbin/ip"
+redsocks = "/usr/sbin/redsocks"
+sslocal = "/usr/sbin/sslocal"
+dnstt_client = "/usr/sbin/dnstt-client"
+nmcli = "/usr/bin/nmcli"
+
+[runtime]
+state_dir = "/tmp/blazegate"
+manage_network_manager = true
+dnsmasq_user = "dnsmasq"
+readiness_timeout = 10.0
+poll_interval = 1.0
+
+[logging]
+level = "INFO"

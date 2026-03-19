@@ -1,0 +1,10 @@
+tests/
+tasks/
+blazegate/__pycache__
+blazegate_console/__pycache__
+*.egg-info/
+tests/__pycache__/
+blazegate.toml
+dnstt-server.pub
+*.log
+github/
