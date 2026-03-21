@@ -74,6 +74,71 @@ the remote DNSTT server.
 This is especially handy when the host machine can still send DNS traffic even
 though normal web access is blocked or forced through a captive portal.
 
+**DNS Tunnel Setup**
+
+BlazeGate can launch the local `dnstt-client`, but you still need a remote
+DNSTT server and a reachable Shadowsocks server behind it. DNSTT-specific
+details come from the upstream project:
+https://www.bamsoftware.com/software/dnstt/
+
+At a high level, the setup looks like this:
+
+1. Configure DNS for the tunnel domain.
+   Add records like these with your DNS provider or registrar:
+
+   ```text
+   A     tns.example.com   -> 203.0.113.2
+   AAAA  tns.example.com   -> 2001:db8::2
+   NS    t.example.com     -> tns.example.com
+   ```
+
+2. Prepare the remote server.
+   Generate key pair:
+   ```bash
+   ./dnstt-server -gen-key -privkey-file server.key -pubkey-file server.pub
+   ```
+
+   Open UDP port `5300` and redirect incoming DNS traffic on UDP port `53` to
+   the DNSTT listener:
+
+   ```bash
+   sudo iptables -I INPUT -p udp --dport 5300 -j ACCEPT
+   sudo iptables -t nat -I PREROUTING -i eth0 -p udp --dport 53 -j REDIRECT --to-ports 5300
+   sudo ip6tables -I INPUT -p udp --dport 5300 -j ACCEPT
+   sudo ip6tables -t nat -I PREROUTING -i eth0 -p udp --dport 53 -j REDIRECT --to-ports 5300
+   ```
+
+3. Start `dnstt-server` on the remote host.
+
+   ```bash
+   ./dnstt-server -udp :5300 -privkey-file server.key t.example.com 127.0.0.1:1080
+   ```
+
+   In this example, `dnstt-server` forwards decrypted traffic to a local
+   Shadowsocks server listening on `127.0.0.1:1080`.
+
+4. Start the remote Shadowsocks server.
+
+   ```bash
+   cat > shadowsocks-server.json <<'EOF'
+   {
+     "server": "127.0.0.1",
+     "server_port": 1080,
+     "password": "some-random-string",
+     "method": "chacha20-ietf-poly1305",
+     "mode": "tcp_and_udp",
+     "timeout": 300
+   }
+   EOF
+
+   ./ssserver -c shadowsocks-server.json
+   ```
+
+5. Run BlazeGate on the hotspot machine.
+   With `[shadowsocks]` and `[dnstt]` configured, BlazeGate starts `sslocal`
+   and `dnstt-client` locally and sends hotspot client traffic through the DNS
+   tunnel to the remote server you prepared above.
+
 ## DNS Behavior
 
 BlazeGate can also force hotspot clients' DNS through the proxy path.
