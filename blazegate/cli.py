@@ -5,7 +5,7 @@ import logging
 from pathlib import Path
 import sys
 
-from blazegate.config import DEFAULT_SAMPLE_PATH, GatewayConfig, load_config, render_sample_config
+from blazegate.config import ConfigError, DEFAULT_SAMPLE_PATH, GatewayConfig, load_config, render_sample_config
 from blazegate.runtime import GatewayService, RuntimeErrorWithContext, run_checks
 
 
@@ -41,13 +41,12 @@ def load_runtime_config(args: argparse.Namespace) -> GatewayConfig:
 
 
 def command_print_sample(args: argparse.Namespace) -> int:
-    config = GatewayConfig()
-    sample = render_sample_config(config)
+    sample = render_sample_config()
     if args.output == "-":
         sys.stdout.write(sample)
         return 0
-    output_path = Path(args.output)
-    output_path.write_text(sample)
+    output_path = Path(args.output).expanduser()
+    output_path.write_text(sample, encoding="utf-8")
     print(output_path)
     return 0
 
@@ -89,7 +88,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "stop":
             return command_stop(args)
         parser.error(f"unknown command {args.command}")
-    except (RuntimeErrorWithContext, ValueError) as exc:
+    except (RuntimeErrorWithContext, ConfigError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     return 0

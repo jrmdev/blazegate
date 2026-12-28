@@ -2,18 +2,25 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
-import grp
 import json
 import logging
 import os
 from pathlib import Path
-import pwd
 import shutil
 import signal
+import stat
 import subprocess
+import sys
+import tempfile
 import threading
 import time
-from typing import IO, Any, Iterable
+from contextlib import contextmanager
+from typing import Callable, IO, Any, Iterable, Iterator
+
+if sys.platform == "linux":
+    import fcntl
+    import grp
+    import pwd
 
 from blazegate.config import ConfigError, GatewayConfig
 
@@ -24,13 +31,10 @@ FILTER_INPUT_CHAIN = "BLAZEGATE_INPUT"
 FILTER_FORWARD_CHAIN = "BLAZEGATE_FORWARD"
 NAT_PREROUTING_CHAIN = "BLAZEGATE_REDIRECT"
 NAT_POSTROUTING_CHAIN = "BLAZEGATE_POSTROUTING"
-LEGACY_NAT_PREROUTING_CHAIN = "BLAZEGATE_DNS_REDIRECT"
-LEGACY_MANGLE_PREROUTING_CHAIN = "BLAZEGATE_MARK_IN"
-LEGACY_MANGLE_OUTPUT_CHAIN = "BLAZEGATE_MARK_OUT"
-LEGACY_ROUTE_TABLE = 770
-LEGACY_RULE_PRIORITY = 17700
-LEGACY_MARK = 77
 IP_FORWARD_PATH = Path("/proc/sys/net/ipv4/ip_forward")
+BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
+GATEWAY_LOCK_PATH = Path("/run/blazegate.lock")
+COMMAND_TIMEOUT = 15.0
 
 REDSOCKS_TCP_PORT = 12345
 REDSOCKS_DNSTC_PORT = 5300
@@ -67,6 +71,7 @@ def resolve_binary(path_hint: str) -> str:
 
 
 def resolve_dnsmasq_identity(preferred_user: str, preferred_group: str | None) -> DNSMasqIdentity:
+    ensure_linux()
     user_candidates = [preferred_user]
     if preferred_user != "nobody":
         user_candidates.append("nobody")
@@ -106,6 +111,9 @@ def resolve_dnsmasq_identity(preferred_user: str, preferred_group: str | None) -
         raise RuntimeErrorWithContext(
             f"unable to resolve dnsmasq runtime group; tried {', '.join(group_candidates)}"
         ) from last_group_error
+
+    if user.pw_uid == 0 or group_obj.gr_gid == 0:
+        raise RuntimeErrorWithContext("dnsmasq runtime user and group must not be root")
 
     return DNSMasqIdentity(
         user=user.pw_name,
@@ -337,10 +345,42 @@ def command_to_text(argv: Iterable[str]) -> str:
     return " ".join(argv)
 
 
+def ensure_linux() -> None:
+    if sys.platform != "linux":
+        raise RuntimeErrorWithContext("gateway orchestration requires Linux")
+
+
+def process_start_ticks(pid: int) -> int:
+    # The parenthesized comm field can itself contain spaces and parentheses.
+    fields = Path(f"/proc/{pid}/stat").read_text(errors="replace").rsplit(")", 1)[1].split()
+    return int(fields[19])
+
+
+def write_private_file(path: Path, text: str) -> None:
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as handle:
+            temp_path = Path(handle.name)
+            handle.write(text)
+        temp_path.replace(path)
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+
+
+def execute_command(argv: list[str], timeout: float = COMMAND_TIMEOUT) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(argv, text=True, errors="replace", capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeErrorWithContext(f"command timed out after {timeout:g}s: {command_to_text(argv)}") from exc
+    except OSError as exc:
+        raise RuntimeErrorWithContext(f"could not run {command_to_text(argv)}: {exc}") from exc
+
+
 class GatewayService:
     def __init__(self, config: GatewayConfig):
         self.config = config
-        self.runtime_dir = Path(config.runtime.state_dir).expanduser()
+        self.runtime_dir = Path(os.path.abspath(Path(config.runtime.state_dir).expanduser()))
         self.pid_file = self.runtime_dir / "blazegate.pid"
         self.state_file = self.runtime_dir / "state.json"
         self.hostapd_conf = self.runtime_dir / "hostapd.conf"
@@ -353,88 +393,151 @@ class GatewayService:
         self.sslocal_proc: subprocess.Popen[str] | None = None
         self.dnstt_proc: subprocess.Popen[str] | None = None
         self._redsocks_stderr_tail: deque[str] = deque(maxlen=REDSOCKS_STDERR_TAIL_LINES)
+        self._redsocks_stderr_lock = threading.Lock()
         self._stopping = False
-        self._nmcli_disabled = False
+        self._rollback: list[tuple[str, Callable[[], None]]] = []
+        self._children: list[tuple[str, subprocess.Popen[str]]] = []
         self._firewall_mode: str | None = None
         self._original_ip_forward: str | None = None
+        self._start_ticks: int | None = None
+        self._boot_id: str | None = None
         self.identity: DNSMasqIdentity | None = None
 
     def run(self) -> int:
         self.ensure_root()
-        self.ensure_not_running()
         self.config.validate()
-        self.identity = resolve_dnsmasq_identity(
-            self.config.runtime.dnsmasq_user,
-            self.config.runtime.dnsmasq_group,
-        )
-        self.runtime_dir.mkdir(parents=True, exist_ok=True)
-        self.cleanup_stale_state()
-        self.write_runtime_configs()
-        self.write_pid()
-        self.install_signal_handlers()
-
-        try:
-            self.configure_interface()
-            self.start_dnsmasq()
-            self.start_hostapd()
-            if self.config.proxy_enabled:
-                self.start_shadowsocks()
-                if self.config.dnstt_enabled:
-                    self.start_dnstt()
-                self.start_redsocks()
-                self.install_proxy_firewall()
+        with self.exclusive_start(), self.signal_handlers():
+            self.prepare_runtime_dir(create=True)
+            if os.path.lexists(self.state_file) or os.path.lexists(self.pid_file):
+                raise RuntimeErrorWithContext(
+                    f"gateway state or PID file already exists in {self.runtime_dir}; verify that no old gateway is running "
+                    "and recover any leftover host changes before removing it"
+                )
+            self.identity = resolve_dnsmasq_identity(
+                self.config.runtime.dnsmasq_user,
+                self.config.runtime.dnsmasq_group,
+            )
+            self._start_ticks = process_start_ticks(os.getpid())
+            self._boot_id = BOOT_ID_PATH.read_text().strip()
+            try:
+                self.write_state(active=False)
+                self.write_pid()
+                startup = [self.write_runtime_configs, self.configure_interface, self.start_dnsmasq]
+                if self.config.proxy_enabled:
+                    startup.append(self.start_shadowsocks)
+                    if self.config.dnstt_enabled:
+                        startup.append(self.start_dnstt)
+                    startup.extend([self.start_redsocks, self.install_proxy_firewall])
+                else:
+                    startup.append(self.install_nat_firewall)
+                startup.append(self.start_hostapd)
+                for step in startup:
+                    if self._stopping:
+                        break
+                    self.check_children()
+                    step()
+                if not self._stopping:
+                    self.check_children()
+                    self.write_state(active=True)
+                    self.monitor_processes()
+            except BaseException as exc:
+                try:
+                    self.cleanup()
+                except RuntimeErrorWithContext as cleanup_error:
+                    exc.add_note(str(cleanup_error))
+                    LOG.error("%s", cleanup_error)
+                raise
             else:
-                self.install_nat_firewall()
-            self.write_state()
-            self.monitor_processes()
-        except BaseException:
-            self.cleanup()
-            raise
-
-        self.cleanup()
+                self.cleanup()
         return 0
 
     def stop(self) -> int:
-        if not self.pid_file.exists():
-            raise RuntimeErrorWithContext(f"no pid file found at {self.pid_file}")
-        pid = int(self.pid_file.read_text().strip())
+        self.ensure_root()
+        self.prepare_runtime_dir(create=False)
+        state = self.read_state()
         try:
-            os.kill(pid, signal.SIGTERM)
-        except ProcessLookupError as exc:
-            self.pid_file.unlink(missing_ok=True)
-            raise RuntimeErrorWithContext(f"stale pid file for process {pid}") from exc
+            pid_info = self.pid_file.lstat()
+        except FileNotFoundError:
+            pid_info = None
+        if not state or pid_info is None or not self.is_private_file(pid_info):
+            raise RuntimeErrorWithContext(f"no verifiable running gateway in {self.runtime_dir}")
+        pid = state.get("pid")
+        ticks = state.get("pid_start_ticks")
+        if (type(pid) is not int or not 1 < pid <= 2**31 - 1 or
+                type(ticks) is not int or ticks < 0 or
+                self.pid_file.read_text(encoding="utf-8").strip() != str(pid) or
+                state.get("boot_id") != BOOT_ID_PATH.read_text().strip()):
+            raise RuntimeErrorWithContext("invalid or stale gateway process identity; refusing to signal")
+        if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+            raise RuntimeErrorWithContext("safe shutdown requires Linux pidfd support; no signal sent")
+        try:
+            fd = os.pidfd_open(pid)
+            try:
+                if process_start_ticks(pid) != ticks:
+                    raise RuntimeErrorWithContext(f"stale gateway process identity for PID {pid}; refusing to signal")
+                signal.pidfd_send_signal(fd, signal.SIGTERM)
+            finally:
+                os.close(fd)
+        except (ProcessLookupError, FileNotFoundError) as exc:
+            raise RuntimeErrorWithContext(f"gateway process {pid} is no longer running") from exc
+        except OSError as exc:
+            raise RuntimeErrorWithContext(f"could not safely signal gateway process {pid}: {exc}") from exc
         return 0
 
     def ensure_root(self) -> None:
+        ensure_linux()
         if os.geteuid() != 0:
             raise RuntimeErrorWithContext("start and stop must be run as root")
 
-    def ensure_not_running(self) -> None:
-        if not self.pid_file.exists():
-            return
-        pid_text = self.pid_file.read_text().strip()
-        if not pid_text:
-            self.pid_file.unlink(missing_ok=True)
-            return
-        pid = int(pid_text)
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            self.pid_file.unlink(missing_ok=True)
-            return
-        raise RuntimeErrorWithContext(f"blazegate already running with pid {pid}")
+    @staticmethod
+    def is_private_file(info: os.stat_result) -> bool:
+        return stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022
 
-    def install_signal_handlers(self) -> None:
-        def handler(signum: int, _frame: object) -> None:
-            LOG.info("received signal %s", signum)
+    def prepare_runtime_dir(self, *, create: bool) -> None:
+        for parent in reversed(self.runtime_dir.parents):
+            info = parent.lstat()
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or
+                    (info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX)):
+                raise RuntimeErrorWithContext(f"untrusted gateway state directory parent: {parent}")
+        if create:
+            self.runtime_dir.mkdir(mode=0o700, exist_ok=True)
+        info = self.runtime_dir.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077:
+            raise RuntimeErrorWithContext(f"gateway state directory must be root-owned and private (0700): {self.runtime_dir}")
+
+    @contextmanager
+    def exclusive_start(self) -> Iterator[None]:
+        # Firewall chain names and ip_forward are shared across state directories.
+        fd = os.open(GATEWAY_LOCK_PATH, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+                raise RuntimeErrorWithContext(f"untrusted gateway lock: {GATEWAY_LOCK_PATH}")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise RuntimeErrorWithContext("another BlazeGate instance is running") from exc
+            yield
+        finally:
+            os.close(fd)
+
+    @contextmanager
+    def signal_handlers(self) -> Iterator[None]:
+        def handler(_signum: int, _frame: object) -> None:
             self._stopping = True
 
-        signal.signal(signal.SIGINT, handler)
-        signal.signal(signal.SIGTERM, handler)
+        previous = {}
+        try:
+            for signum in (signal.SIGINT, signal.SIGTERM):
+                previous[signum] = signal.getsignal(signum)
+                signal.signal(signum, handler)
+            yield
+        finally:
+            for signum, old_handler in previous.items():
+                signal.signal(signum, old_handler)
 
     def write_pid(self) -> None:
-        self.runtime_dir.mkdir(parents=True, exist_ok=True)
-        self.pid_file.write_text(f"{os.getpid()}\n")
+        write_private_file(self.pid_file, f"{os.getpid()}\n")
 
     def mode_name(self) -> str:
         if self.config.nat_only:
@@ -443,7 +546,7 @@ class GatewayService:
             return "shadowsocks+dnstt"
         return "shadowsocks"
 
-    def write_state(self) -> None:
+    def write_state(self, *, active: bool) -> None:
         files = {
             "hostapd_conf": str(self.hostapd_conf),
             "dnsmasq_conf": str(self.dnsmasq_conf),
@@ -454,43 +557,41 @@ class GatewayService:
 
         payload = {
             "pid": os.getpid(),
+            "pid_start_ticks": self._start_ticks,
+            "boot_id": self._boot_id,
+            "active": active,
             "interface": self.config.ap.interface,
             "egress_interface": self.config.network.egress_interface,
             "gateway": self.config.gateway_ip,
             "mode": self.mode_name(),
             "firewall_mode": self._firewall_mode,
             "components": {
-                "hostapd": True,
-                "dnsmasq": True,
-                "redsocks": self.config.proxy_enabled,
-                "shadowsocks": self.config.proxy_enabled,
-                "dnstt": self.config.dnstt_enabled,
+                "hostapd": active,
+                "dnsmasq": active,
+                "redsocks": active and self.config.proxy_enabled,
+                "shadowsocks": active and self.config.proxy_enabled,
+                "dnstt": active and self.config.dnstt_enabled,
             },
             "files": files,
             "original_ip_forward": self._original_ip_forward,
         }
-        self.state_file.write_text(json.dumps(payload, indent=2) + "\n")
+        write_private_file(self.state_file, json.dumps(payload, indent=2) + "\n")
 
     def write_runtime_configs(self) -> None:
         if self.identity is None:
             raise RuntimeErrorWithContext("dnsmasq identity not resolved")
-        self.hostapd_conf.write_text(render_hostapd_config(self.config))
-        self.dnsmasq_conf.write_text(render_dnsmasq_config(self.config, self.identity))
+        write_private_file(self.hostapd_conf, render_hostapd_config(self.config))
+        write_private_file(self.dnsmasq_conf, render_dnsmasq_config(self.config, self.identity))
         if self.config.proxy_enabled:
-            self.redsocks_conf.write_text(render_redsocks_config(self.config))
-            self.shadowsocks_conf.write_text(render_shadowsocks_config(self.config))
+            write_private_file(self.redsocks_conf, render_redsocks_config(self.config))
+            write_private_file(self.shadowsocks_conf, render_shadowsocks_config(self.config))
         else:
             self.redsocks_conf.unlink(missing_ok=True)
             self.shadowsocks_conf.unlink(missing_ok=True)
 
     def run_command(self, argv: list[str], check: bool = True) -> subprocess.CompletedProcess[str]:
         LOG.debug("running: %s", command_to_text(argv))
-        result = subprocess.run(
-            argv,
-            check=False,
-            text=True,
-            capture_output=True,
-        )
+        result = execute_command(argv)
         if result.stdout.strip():
             LOG.debug("stdout from %s: %s", command_to_text(argv), result.stdout.strip())
         if result.stderr.strip():
@@ -502,28 +603,37 @@ class GatewayService:
             )
         return result
 
-    def try_command(self, argv: list[str]) -> None:
-        try:
-            self.run_command(argv, check=True)
-        except RuntimeErrorWithContext:
-            LOG.debug("ignoring failed cleanup command: %s", command_to_text(argv))
+    def remember_command(self, argv: list[str]) -> None:
+        self._rollback.append((command_to_text(argv), lambda: self.run_command(argv)))
 
     def configure_interface(self) -> None:
-        if self.config.runtime.manage_network_manager and Path(resolve_binary(self.config.paths.nmcli)).exists():
-            result = self.run_command(
-                [resolve_binary(self.config.paths.nmcli), "device", "set", self.config.ap.interface, "managed", "no"],
-                check=False,
-            )
-            if result.returncode == 0:
-                self._nmcli_disabled = True
-            else:
-                LOG.warning("nmcli could not take over %s, continuing", self.config.ap.interface)
-
         ip = resolve_binary(self.config.paths.ip)
-        self.run_command([ip, "link", "set", "dev", self.config.ap.interface, "down"])
-        self.run_command([ip, "addr", "flush", "dev", self.config.ap.interface])
-        self.run_command([ip, "addr", "add", self.config.ap.address, "dev", self.config.ap.interface])
-        self.run_command([ip, "link", "set", "dev", self.config.ap.interface, "up"])
+        interface = self.config.ap.interface
+        link = self.run_command([ip, "-j", "link", "show", "dev", interface])
+        try:
+            flags = json.loads(link.stdout)[0]["flags"]
+            if not isinstance(flags, list):
+                raise ValueError("expected interface flags")
+        except (ValueError, TypeError, KeyError, IndexError) as exc:
+            raise RuntimeErrorWithContext(f"could not determine link state for {interface}") from exc
+        was_up = "UP" in flags
+
+        if self.config.runtime.manage_network_manager:
+            nmcli = resolve_binary(self.config.paths.nmcli)
+            managed = self.run_command([nmcli, "-g", "GENERAL.NM-MANAGED", "device", "show", interface]).stdout.strip()
+            if managed not in {"yes", "no"}:
+                raise RuntimeErrorWithContext(f"could not determine NetworkManager state for {interface}")
+            if managed == "yes":
+                manage = [nmcli, "device", "set", interface, "managed"]
+                self.remember_command([*manage, "yes"])
+                self.run_command([*manage, "no"])
+
+        link_set = [ip, "link", "set", "dev", interface]
+        self.remember_command([*link_set, "up" if was_up else "down"])
+        address = [self.config.ap_interface.with_prefixlen, "dev", interface]
+        self.run_command([ip, "-4", "addr", "add", *address])
+        self.remember_command([ip, "-4", "addr", "del", *address])
+        self.run_command([*link_set, "up"])
 
     def start_process(
         self,
@@ -533,36 +643,32 @@ class GatewayService:
         capture_stderr: bool = False,
     ) -> subprocess.Popen[str]:
         LOG.info("starting %s", name)
-        process = subprocess.Popen(
-            command,
-            text=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE if capture_stderr else subprocess.DEVNULL,
-            bufsize=1 if capture_stderr else -1,
-        )
-        time.sleep(0.5)
-        if process.poll() is not None:
-            raise RuntimeErrorWithContext(f"{name} exited immediately")
+        try:
+            process = subprocess.Popen(
+                command,
+                text=True,
+                errors="replace",
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE if capture_stderr else None,
+                start_new_session=True,
+                bufsize=1 if capture_stderr else -1,
+            )
+        except OSError as exc:
+            raise RuntimeErrorWithContext(f"could not start {name}: {exc}") from exc
+        self._children.append((name, process))
+        if capture_stderr:
+            self.start_redsocks_log_pump(process)
+        # Early-exit detection only; this does not prove the daemon is ready.
+        self.wait_or_stop(min(0.5, self.config.runtime.readiness_timeout))
+        if not self._stopping:
+            self.check_children()
         return process
 
     def start_redsocks(self) -> None:
         self.validate_redsocks_config()
         command = build_redsocks_command(self.config, self.redsocks_conf)
-        self._redsocks_stderr_tail.clear()
-        self.redsocks_proc = subprocess.Popen(
-            command,
-            text=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            bufsize=1,
-        )
-        self.start_redsocks_log_pump()
-        time.sleep(0.5)
-        if self.redsocks_proc.poll() is not None:
-            details = self.format_redsocks_stderr_tail()
-            if details:
-                raise RuntimeErrorWithContext(f"redsocks exited immediately: {details}")
-            raise RuntimeErrorWithContext("redsocks exited immediately")
+        self.redsocks_proc = self.start_process("redsocks", command, capture_stderr=True)
 
     def start_shadowsocks(self) -> None:
         command = build_sslocal_command(self.config, self.shadowsocks_conf)
@@ -580,12 +686,12 @@ class GatewayService:
         details = result.stderr.strip() or result.stdout.strip() or f"exit status {result.returncode}"
         raise RuntimeErrorWithContext(f"redsocks config test failed: {details}")
 
-    def start_redsocks_log_pump(self) -> None:
-        if self.redsocks_proc is None or self.redsocks_proc.stderr is None:
+    def start_redsocks_log_pump(self, process: subprocess.Popen[str]) -> None:
+        if process.stderr is None:
             return
         thread = threading.Thread(
             target=self.pump_redsocks_stderr,
-            args=(self.redsocks_proc.stderr,),
+            args=(process.stderr,),
             daemon=True,
         )
         thread.start()
@@ -596,7 +702,8 @@ class GatewayService:
                 line = raw_line.strip()
                 if not line:
                     continue
-                self._redsocks_stderr_tail.append(line)
+                with self._redsocks_stderr_lock:
+                    self._redsocks_stderr_tail.append(line)
                 if self.is_benign_redsocks_stderr(line):
                     LOG.debug("suppressed benign redsocks stderr: %s", line)
                     continue
@@ -605,9 +712,8 @@ class GatewayService:
             stream.close()
 
     def format_redsocks_stderr_tail(self) -> str:
-        if not self._redsocks_stderr_tail:
-            return ""
-        return " | ".join(self._redsocks_stderr_tail)
+        with self._redsocks_stderr_lock:
+            return " | ".join(self._redsocks_stderr_tail)
 
     def is_benign_redsocks_stderr(self, line: str) -> bool:
         return (
@@ -619,8 +725,10 @@ class GatewayService:
         current = self.read_ip_forward()
         if current not in {"0", "1"}:
             raise RuntimeErrorWithContext(f"unexpected ip_forward value: {current!r}")
-        self._original_ip_forward = current
         if current != "1":
+            self._original_ip_forward = current
+            self.write_state(active=False)
+            self._rollback.append(("restore ip_forward", self.restore_ip_forward))
             self.write_ip_forward("1")
 
     def restore_ip_forward(self) -> None:
@@ -638,14 +746,17 @@ class GatewayService:
     def install_firewall_plan(self, plan: FirewallPlan) -> None:
         for command in plan.create:
             self.run_command(command)
-        for command in plan.attach:
-            self.run_command(command)
+            self.remember_command([*command[:4], "-X", *command[5:]])
         for command in plan.rules:
             self.run_command(command)
+            self.remember_command([*command[:4], "-D", *command[5:]])
+        for command in plan.attach:
+            self.run_command(command)
+            self.remember_command([*command[:4], "-D", command[5], *command[7:]])
 
     def install_nat_firewall(self) -> None:
-        self.enable_ip_forward()
         self.install_firewall_plan(build_nat_firewall_plan(self.config))
+        self.enable_ip_forward()
         self._firewall_mode = "nat"
 
     def install_proxy_firewall(self) -> None:
@@ -660,6 +771,22 @@ class GatewayService:
         command = build_hostapd_command(self.config, self.hostapd_conf)
         self.hostapd_proc = self.start_process("hostapd", command)
 
+    def check_children(self) -> None:
+        for name, process in self._children:
+            code = process.poll()
+            if code is not None:
+                details = self.format_redsocks_stderr_tail() if name == "redsocks" else ""
+                suffix = f": {details}" if details else ""
+                raise RuntimeErrorWithContext(f"{name} exited with code {code}{suffix}")
+
+    def wait_or_stop(self, seconds: float) -> None:
+        deadline = time.monotonic() + seconds
+        while not self._stopping:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(remaining, 0.1))
+
     def monitor_processes(self) -> None:
         LOG.info(
             "hotspot %s on %s is active, gateway %s, mode %s",
@@ -669,62 +796,46 @@ class GatewayService:
             self.mode_name(),
         )
         while not self._stopping:
-            for name, process in (
-                ("dnsmasq", self.dnsmasq_proc),
-                ("hostapd", self.hostapd_proc),
-                ("sslocal", self.sslocal_proc),
-                ("dnstt-client", self.dnstt_proc),
-                ("redsocks", self.redsocks_proc),
-            ):
-                if process is not None and process.poll() is not None:
-                    raise RuntimeErrorWithContext(f"{name} exited with code {process.returncode}")
-            time.sleep(self.config.runtime.poll_interval)
+            self.check_children()
+            self.wait_or_stop(self.config.runtime.poll_interval)
 
     def cleanup(self) -> None:
         self._stopping = True
-        self.stop_process(self.redsocks_proc)
-        self.stop_process(self.dnstt_proc)
-        self.stop_process(self.sslocal_proc)
-        self.stop_process(self.hostapd_proc)
-        self.stop_process(self.dnsmasq_proc)
-        self.remove_firewall(force=True)
-        self.restore_ip_forward()
-        self.restore_interface()
-        self.restore_network_manager()
-        self.state_file.unlink(missing_ok=True)
-        self.pid_file.unlink(missing_ok=True)
-        self.hostapd_conf.unlink(missing_ok=True)
-        self.dnsmasq_conf.unlink(missing_ok=True)
-        self.redsocks_conf.unlink(missing_ok=True)
-        self.shadowsocks_conf.unlink(missing_ok=True)
+        failures: list[str] = []
 
-    def cleanup_stale_state(self) -> None:
-        state = self.read_state()
-        self.remove_firewall(force=True)
-        self.restore_saved_ip_forward(state)
-        self.remove_legacy_firewall()
-        self.remove_legacy_policy_routing()
-        self.state_file.unlink(missing_ok=True)
+        def attempt(label: str, action: Callable[[], None]) -> None:
+            try:
+                action()
+            except (RuntimeErrorWithContext, OSError, subprocess.SubprocessError) as exc:
+                failures.append(f"{label}: {exc}")
+
+        for name, child in reversed(self._children):
+            attempt(f"stop {name}", lambda: self.stop_process(child))
+        for label, undo in reversed(self._rollback):
+            attempt(label, undo)
+        for path in (self.pid_file, self.hostapd_conf, self.dnsmasq_conf, self.redsocks_conf, self.shadowsocks_conf):
+            attempt(f"remove {path}", lambda: path.unlink(missing_ok=True))
+        if not failures:
+            attempt(f"remove {self.state_file}", lambda: self.state_file.unlink(missing_ok=True))
+        if failures:
+            raise RuntimeErrorWithContext("gateway cleanup incomplete: " + "; ".join(failures))
 
     def read_state(self) -> dict[str, Any] | None:
-        if not self.state_file.exists():
-            return None
         try:
-            return json.loads(self.state_file.read_text())
-        except json.JSONDecodeError:
-            LOG.warning("ignoring unreadable state file %s", self.state_file)
+            if not self.is_private_file(self.state_file.lstat()):
+                LOG.warning("ignoring untrusted state file %s", self.state_file)
+                return None
+            state = json.loads(self.state_file.read_text(encoding="utf-8"))
+        except FileNotFoundError:
             return None
+        except ValueError:
+            state = None
+        if not isinstance(state, dict):
+            LOG.warning("ignoring invalid state file %s", self.state_file)
+            return None
+        return state
 
-    def restore_saved_ip_forward(self, state: dict[str, Any] | None) -> None:
-        if not state:
-            return
-        original = state.get("original_ip_forward")
-        if original in {"0", "1"}:
-            self.write_ip_forward(original)
-
-    def stop_process(self, process: subprocess.Popen[str] | None) -> None:
-        if process is None:
-            return
+    def stop_process(self, process: subprocess.Popen[str]) -> None:
         if process.poll() is not None:
             return
         process.terminate()
@@ -733,91 +844,6 @@ class GatewayService:
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait(timeout=5)
-
-    def remove_firewall(self, force: bool = False) -> None:
-        if self._firewall_mode is None and not force:
-            return
-        self.remove_proxy_firewall()
-        self.remove_nat_firewall()
-        self._firewall_mode = None
-
-    def remove_proxy_firewall(self) -> None:
-        iptables = resolve_binary(self.config.paths.iptables)
-        hotspot_if = self.config.ap.interface
-        commands = [
-            [iptables, "-w", "-t", "filter", "-D", "INPUT", "-i", hotspot_if, "-j", FILTER_INPUT_CHAIN],
-            [iptables, "-w", "-t", "filter", "-D", "FORWARD", "-i", hotspot_if, "-j", FILTER_FORWARD_CHAIN],
-            [iptables, "-w", "-t", "filter", "-D", "FORWARD", "-o", hotspot_if, "-j", FILTER_FORWARD_CHAIN],
-            [iptables, "-w", "-t", "nat", "-D", "PREROUTING", "-i", hotspot_if, "-j", NAT_PREROUTING_CHAIN],
-        ]
-        for command in commands:
-            self.try_command(command)
-        for table, chain in (
-            ("filter", FILTER_INPUT_CHAIN),
-            ("filter", FILTER_FORWARD_CHAIN),
-            ("nat", NAT_PREROUTING_CHAIN),
-        ):
-            self.try_command([iptables, "-w", "-t", table, "-F", chain])
-            self.try_command([iptables, "-w", "-t", table, "-X", chain])
-
-    def remove_nat_firewall(self) -> None:
-        iptables = resolve_binary(self.config.paths.iptables)
-        hotspot_if = self.config.ap.interface
-        egress_if = self.config.network.egress_interface
-        commands = [
-            [iptables, "-w", "-t", "filter", "-D", "INPUT", "-i", hotspot_if, "-j", FILTER_INPUT_CHAIN],
-            [iptables, "-w", "-t", "filter", "-D", "FORWARD", "-i", hotspot_if, "-j", FILTER_FORWARD_CHAIN],
-            [iptables, "-w", "-t", "filter", "-D", "FORWARD", "-o", hotspot_if, "-j", FILTER_FORWARD_CHAIN],
-            [iptables, "-w", "-t", "nat", "-D", "POSTROUTING", "-o", egress_if, "-j", NAT_POSTROUTING_CHAIN],
-        ]
-        for command in commands:
-            self.try_command(command)
-        for table, chain in (
-            ("filter", FILTER_INPUT_CHAIN),
-            ("filter", FILTER_FORWARD_CHAIN),
-            ("nat", NAT_POSTROUTING_CHAIN),
-        ):
-            self.try_command([iptables, "-w", "-t", table, "-F", chain])
-            self.try_command([iptables, "-w", "-t", table, "-X", chain])
-
-    def remove_legacy_firewall(self) -> None:
-        iptables = resolve_binary(self.config.paths.iptables)
-        hotspot_if = self.config.ap.interface
-        subnet = str(self.config.subnet)
-        commands = [
-            [iptables, "-w", "-t", "nat", "-D", "PREROUTING", "-i", hotspot_if, "-j", LEGACY_NAT_PREROUTING_CHAIN],
-            [iptables, "-w", "-t", "mangle", "-D", "PREROUTING", "-i", hotspot_if, "-s", subnet, "-j", LEGACY_MANGLE_PREROUTING_CHAIN],
-            [iptables, "-w", "-t", "mangle", "-D", "OUTPUT", "-j", LEGACY_MANGLE_OUTPUT_CHAIN],
-        ]
-        for command in commands:
-            self.try_command(command)
-        for table, chain in (
-            ("nat", LEGACY_NAT_PREROUTING_CHAIN),
-            ("mangle", LEGACY_MANGLE_PREROUTING_CHAIN),
-            ("mangle", LEGACY_MANGLE_OUTPUT_CHAIN),
-        ):
-            self.try_command([iptables, "-w", "-t", table, "-F", chain])
-            self.try_command([iptables, "-w", "-t", table, "-X", chain])
-
-    def remove_legacy_policy_routing(self) -> None:
-        ip = resolve_binary(self.config.paths.ip)
-        table = str(LEGACY_ROUTE_TABLE)
-        priority = str(LEGACY_RULE_PRIORITY)
-        mark = str(LEGACY_MARK)
-        self.try_command([ip, "rule", "del", "fwmark", mark, "table", table, "priority", priority])
-        self.try_command([ip, "route", "flush", "table", table])
-
-    def restore_interface(self) -> None:
-        ip = resolve_binary(self.config.paths.ip)
-        self.try_command([ip, "link", "set", "dev", self.config.ap.interface, "down"])
-        self.try_command([ip, "addr", "flush", "dev", self.config.ap.interface])
-
-    def restore_network_manager(self) -> None:
-        if not self._nmcli_disabled:
-            return
-        nmcli = resolve_binary(self.config.paths.nmcli)
-        self.try_command([nmcli, "device", "set", self.config.ap.interface, "managed", "yes"])
-        self._nmcli_disabled = False
 
 
 @dataclass(slots=True)
@@ -842,6 +868,9 @@ def run_checks(config: GatewayConfig) -> CheckResult:
         add(False, f"configuration error: {exc}")
         return CheckResult(ok=False, lines=lines)
 
+    if sys.platform != "linux":
+        add(False, "gateway orchestration requires Linux")
+        return CheckResult(ok=False, lines=lines)
     add(os.geteuid() == 0, "running as root")
 
     required_binaries = [
@@ -860,13 +889,15 @@ def run_checks(config: GatewayConfig) -> CheckResult:
     if config.dnstt_enabled:
         required_binaries.append(("dnstt-client", config.paths.dnstt_client))
 
+    if config.runtime.manage_network_manager:
+        required_binaries.append(("nmcli", config.paths.nmcli))
+    binaries = {}
     for label, path_hint in required_binaries:
         binary = resolve_binary(path_hint)
-        add(Path(binary).exists(), f"{label} present at {binary}")
-
-    if config.runtime.manage_network_manager:
-        nmcli = resolve_binary(config.paths.nmcli)
-        add(Path(nmcli).exists(), f"nmcli present at {nmcli}")
+        available = bool(path_hint) and Path(binary).is_file() and os.access(binary, os.X_OK)
+        add(available, f"{label} executable at {binary!r}")
+        if available:
+            binaries[label] = binary
 
     try:
         identity = resolve_dnsmasq_identity(
@@ -877,20 +908,19 @@ def run_checks(config: GatewayConfig) -> CheckResult:
     except RuntimeErrorWithContext as exc:
         add(False, str(exc))
 
-    ip = resolve_binary(config.paths.ip)
-    for label, interface in (
-        ("access-point", config.ap.interface),
-        ("egress", config.network.egress_interface),
-    ):
-        result = subprocess.run(
-            [ip, "link", "show", "dev", interface],
-            text=True,
-            capture_output=True,
-        )
-        add(result.returncode == 0, f"{label} interface {interface} is visible to ip")
+    if ip := binaries.get("ip"):
+        for label, interface in (
+            ("access-point", config.ap.interface),
+            ("egress", config.network.egress_interface),
+        ):
+            try:
+                result = execute_command([ip, "link", "show", "dev", interface])
+                add(result.returncode == 0, f"{label} interface {interface} is visible to ip")
+            except RuntimeErrorWithContext as exc:
+                add(False, f"{label} interface {interface}: {exc}")
 
     if config.dnstt_enabled:
         pubkey = Path(config.dnstt.pubkey_file).expanduser()
-        add(pubkey.exists(), f"dnstt pubkey file present at {pubkey}")
+        add(pubkey.is_file(), f"dnstt pubkey file present at {pubkey}")
 
     return CheckResult(ok=ok, lines=lines)

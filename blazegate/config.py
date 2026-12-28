@@ -4,8 +4,12 @@ from dataclasses import asdict, dataclass, field, fields
 import copy
 import ipaddress
 import json
+import logging
+import math
 from pathlib import Path
-from typing import Any, Mapping
+import re
+from types import UnionType
+from typing import Any, Mapping, get_args, get_origin, get_type_hints
 import tomllib
 
 
@@ -114,7 +118,10 @@ class GatewayConfig:
 
     @classmethod
     def from_mapping(cls, mapping: Mapping[str, Any] | None) -> "GatewayConfig":
-        mapping = mapping or {}
+        if mapping is None:
+            mapping = {}
+        if not isinstance(mapping, Mapping) or any(not isinstance(key, str) for key in mapping):
+            raise ConfigError("configuration must be a table with string keys")
         allowed_sections = {field.name for field in fields(cls)}
         unknown_sections = sorted(set(mapping) - allowed_sections)
         if unknown_sections:
@@ -182,45 +189,52 @@ class GatewayConfig:
         return self.shadowsocks.server_port
 
     def validate(self) -> "GatewayConfig":
-        subnet = self.subnet
-        gateway = ipaddress.ip_address(self.gateway_ip)
+        for section in fields(self):
+            _validate_fields(section.name, getattr(self, section.name))
 
-        if not self.ap.interface:
-            raise ConfigError("ap.interface must not be empty")
-        if not self.ap.ssid:
-            raise ConfigError("ap.ssid must not be empty")
-        if not 8 <= len(self.ap.passphrase) <= 63:
-            raise ConfigError("ap.passphrase must be between 8 and 63 characters")
+        iface = self.ap_interface
+        subnet, gateway = iface.network, iface.ip
+        for name, value in (
+            ("ap.interface", self.ap.interface),
+            ("network.egress_interface", self.network.egress_interface),
+        ):
+            # Linux interface names are at most 15 bytes. Disallow option-like
+            # names and wildcard characters understood by iptables/dnsmasq.
+            if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}", value):
+                raise ConfigError(f"{name} must be a valid, literal Linux interface name")
+        if self.ap.interface == self.network.egress_interface:
+            raise ConfigError("AP and egress interfaces must be different")
+        if not 1 <= len(self.ap.ssid.encode("utf-8")) <= 32:
+            raise ConfigError("ap.ssid must be between 1 and 32 UTF-8 bytes")
+        if not re.fullmatch(r"[ -~]{8,63}", self.ap.passphrase):
+            raise ConfigError("ap.passphrase must be between 8 and 63 printable ASCII characters")
         if self.ap.channel <= 0:
             raise ConfigError("ap.channel must be positive")
-        if not self.network.egress_interface:
-            raise ConfigError("network.egress_interface must not be empty")
+        if not re.fullmatch(r"[A-Z]{2}", self.ap.country_code):
+            raise ConfigError("ap.country_code must be two uppercase letters")
+        if not re.fullmatch(r"(?:[0-9]+[smhdw]?|infinite)", self.dhcp.lease_time):
+            raise ConfigError("dhcp.lease_time must be a duration or 'infinite'")
 
-        listen_ip = ipaddress.ip_address(self.dns.listen)
+        listen_ip = _ipv4("dns.listen", self.dns.listen)
         if listen_ip != gateway:
             raise ConfigError("dns.listen must match the hotspot gateway address")
 
-        start_ip = ipaddress.ip_address(self.dhcp.range_start)
-        end_ip = ipaddress.ip_address(self.dhcp.range_end)
-        if start_ip not in subnet or end_ip not in subnet:
-            raise ConfigError("dhcp range must fall inside the hotspot subnet")
-        if int(start_ip) > int(end_ip):
+        start_ip = _ipv4("dhcp.range_start", self.dhcp.range_start)
+        end_ip = _ipv4("dhcp.range_end", self.dhcp.range_end)
+        if not all(subnet.network_address < addr < subnet.broadcast_address for addr in (gateway, start_ip, end_ip)):
+            raise ConfigError("gateway and DHCP range must use usable hotspot subnet addresses")
+        if start_ip > end_ip:
             raise ConfigError("dhcp.range_start must not be after dhcp.range_end")
-        if gateway in {start_ip, end_ip}:
+        if start_ip <= gateway <= end_ip:
             raise ConfigError("dhcp range must not include the gateway address")
 
         if not self.dns.upstreams:
             raise ConfigError("dns.upstreams must contain at least one resolver")
         for resolver in self.dns.upstreams:
-            try:
-                ipaddress.ip_address(resolver)
-            except ValueError as exc:
-                raise ConfigError(
-                    f"dns upstream {resolver!r} must be an IP address"
-                ) from exc
+            _ipv4("dns.upstreams entry", resolver)
 
-        if self.shadowsocks.local_port <= 0:
-            raise ConfigError("shadowsocks.local_port must be positive")
+        if not 1 <= self.shadowsocks.local_port <= 65535:
+            raise ConfigError("shadowsocks.local_port must be between 1 and 65535")
         if self.shadowsocks.timeout <= 0:
             raise ConfigError("shadowsocks.timeout must be positive")
         if self.shadowsocks.mode not in {"tcp_only", "udp_only", "tcp_and_udp"}:
@@ -228,8 +242,8 @@ class GatewayConfig:
         if self.shadowsocks.keep_alive is not None and self.shadowsocks.keep_alive <= 0:
             raise ConfigError("shadowsocks.keep_alive must be positive when set")
 
-        if self.dnstt.local_port <= 0:
-            raise ConfigError("dnstt.local_port must be positive")
+        if not 1 <= self.dnstt.local_port <= 65535:
+            raise ConfigError("dnstt.local_port must be between 1 and 65535")
         if self.dnstt.transport not in {"udp", "dot", "doh"}:
             raise ConfigError("dnstt.transport must be udp, dot, or doh")
 
@@ -255,17 +269,51 @@ class GatewayConfig:
             else:
                 if not self.shadowsocks.server_host:
                     raise ConfigError("shadowsocks.server_host must not be empty when enabled")
-                if self.shadowsocks.server_port <= 0:
-                    raise ConfigError("shadowsocks.server_port must be positive when enabled")
+                if not 1 <= self.shadowsocks.server_port <= 65535:
+                    raise ConfigError("shadowsocks.server_port must be between 1 and 65535 when enabled")
 
         if self.runtime.poll_interval <= 0:
             raise ConfigError("runtime.poll_interval must be positive")
         if self.runtime.readiness_timeout <= 0:
             raise ConfigError("runtime.readiness_timeout must be positive")
-        if not self.runtime.state_dir:
+        if not self.runtime.state_dir.strip():
             raise ConfigError("runtime.state_dir must not be empty")
+        if not self.runtime.dnsmasq_user.strip():
+            raise ConfigError("runtime.dnsmasq_user must not be empty")
+        if self.logging.level.upper() not in logging.getLevelNamesMapping():
+            raise ConfigError("logging.level must be a recognized level name")
 
         return self
+
+
+def _ipv4(name: str, value: str) -> ipaddress.IPv4Address:
+    try:
+        return ipaddress.IPv4Address(value)
+    except ValueError as exc:
+        raise ConfigError(f"{name} must be an IPv4 address") from exc
+
+
+def _valid_field(value: Any, annotation: Any) -> bool:
+    origin = get_origin(annotation)
+    if origin is UnionType:
+        return any(_valid_field(value, option) for option in get_args(annotation))
+    if origin is list:
+        (item_type,) = get_args(annotation)
+        return isinstance(value, list) and all(_valid_field(item, item_type) for item in value)
+    if annotation is float:
+        try:
+            return type(value) in (int, float) and math.isfinite(value)
+        except OverflowError:
+            return False
+    if annotation is str and isinstance(value, str):
+        return not any(ord(char) < 32 or 127 <= ord(char) <= 159 or 0xD800 <= ord(char) <= 0xDFFF for char in value)
+    return type(value) is annotation
+
+
+def _validate_fields(section_name: str, section: Any) -> None:
+    for name, annotation in get_type_hints(type(section)).items():
+        if not _valid_field(getattr(section, name), annotation):
+            raise ConfigError(f"invalid value for {section_name}.{name}: expected {annotation} without control characters or non-finite numbers")
 
 
 def deep_merge(base: dict[str, Any], overlay: Mapping[str, Any]) -> dict[str, Any]:
@@ -282,10 +330,8 @@ def deep_merge(base: dict[str, Any], overlay: Mapping[str, Any]) -> dict[str, An
 
 
 def _load_section(section_name: str, config_cls: type[Any], values: Any) -> Any:
-    if values is None:
-        values = {}
-    if not isinstance(values, Mapping):
-        raise ConfigError(f"{section_name} must be a table")
+    if not isinstance(values, Mapping) or any(not isinstance(key, str) for key in values):
+        raise ConfigError(f"{section_name} must be a table with string keys")
     allowed_keys = {field.name for field in fields(config_cls)}
     unknown_keys = sorted(set(values) - allowed_keys)
     if unknown_keys:
@@ -297,8 +343,12 @@ def _load_section(section_name: str, config_cls: type[Any], values: Any) -> Any:
 def load_config_file(path: str | Path | None) -> dict[str, Any]:
     if path is None:
         return {}
-    with Path(path).expanduser().open("rb") as handle:
-        return tomllib.load(handle)
+    source = Path(path).expanduser()
+    try:
+        with source.open("rb") as handle:
+            return tomllib.load(handle)
+    except (tomllib.TOMLDecodeError, UnicodeError) as exc:
+        raise ConfigError(f"invalid TOML in {source}: {exc}") from exc
 
 
 def load_config(path: str | Path | None = None, overrides: Mapping[str, Any] | None = None) -> GatewayConfig:
@@ -314,7 +364,7 @@ def _toml_value(value: Any) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, str):
-        return json.dumps(value)
+        return json.dumps(value, ensure_ascii=False).replace("\x7f", r"\u007f")
     if isinstance(value, list):
         return "[" + ", ".join(_toml_value(item) for item in value) + "]"
     return str(value)

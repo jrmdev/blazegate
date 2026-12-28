@@ -189,8 +189,8 @@ their jobs in Python.
   temporary `dnsmasq.conf`, selects a runtime user/group, and keeps the process
   in the foreground so it can supervise it.
 - `iptables`: installs isolated BlazeGate-owned chains for either plain NAT or
-  proxy redirection. BlazeGate also removes those chains during shutdown or
-  stale-state cleanup.
+  proxy redirection. BlazeGate removes the rules and chains it created during
+  orderly shutdown or startup rollback.
 - `ip`: configures the hotspot interface address and link state.
 - `redsocks`: accepts transparently redirected client TCP sessions and forwards
   them to the local SOCKS server. BlazeGate generates and syntax-checks the
@@ -216,18 +216,22 @@ The orchestration sequence during `start` is:
 8. Otherwise install ordinary NAT/forwarding rules.
 9. Monitor child processes and clean up everything on exit.
 
-The `stop` path reverses that by terminating the managed processes, removing
-firewall state, restoring `ip_forward` if BlazeGate changed it, flushing the AP
-interface address, and optionally handing the interface back to NetworkManager.
+The `stop` command verifies the recorded process identity and sends a shutdown
+signal using a Linux pidfd. BlazeGate then stops its managed processes, removes
+only its own firewall rules and AP address, and restores settings it changed.
+If a crash leaves PID or state records behind, startup refuses to overwrite
+those records. Verify that the recorded process is no longer running and
+inspect any remaining firewall rules, interface settings, and state before
+removing stale records and retrying.
 
 ## Commands
 
 Main commands:
 
 - `blazegate print-sample-config`
-- `blazegate check --config /path/to/blazegate.toml`
-- `blazegate start --config /path/to/blazegate.toml`
-- `blazegate stop --config /path/to/blazegate.toml`
+- `blazegate --config /path/to/blazegate.toml check`
+- `blazegate --config /path/to/blazegate.toml start`
+- `blazegate --config /path/to/blazegate.toml stop`
 - `blazegate-console`
 
 Runtime options are read from the TOML config file; the CLI only selects the
@@ -282,10 +286,32 @@ python3 -m pip install -e .
 blazegate-console
 ```
 
+Open `http://127.0.0.1:8080`. The console accepts loopback connections only.
+Run it unprivileged for monitoring and settings; start and stop need either
+root or an explicitly configured command prefix. A privileged console requires
+`BLAZEGATE_DASHBOARD_PASSWORD` and prompts for HTTP Basic login as `admin`.
+Keep the console on the local machine and do not expose it through a reverse proxy.
+
 Useful environment variables:
 
 - `BLAZEGATE_CONFIG_PATH=/path/to/blazegate.toml`
-- `BLAZEGATE_DASHBOARD_HOST=0.0.0.0`
+- `BLAZEGATE_DASHBOARD_HOST=127.0.0.1`
 - `BLAZEGATE_DASHBOARD_PORT=8080`
-- `BLAZEGATE_COMMAND_PREFIX='sudo -n'` if the dashboard itself is not running
-  as root
+- `BLAZEGATE_DASHBOARD_PASSWORD`: set a strong password before privileged use
+- `BLAZEGATE_COMMAND_PREFIX='sudo -n'`: optional for an unprivileged console
+  when a suitable sudo policy is already configured
+
+`./dashboard.sh` uses the project `.venv`, runs the console as root, and defaults
+to `http://127.0.0.1:5566`. Export the dashboard password before running it.
+Configuration saves validate and replace the TOML atomically. They preserve
+supported settings, but not TOML comments or formatting. An unreadable or
+unrecognized file is not overwritten.
+
+## Tests
+
+```bash
+python -B -m unittest discover -s tests -v
+```
+
+The test suite uses mocks for privileged gateway operations. Verify live
+firewall, interface, and service behavior on a suitable Linux host before deployment.

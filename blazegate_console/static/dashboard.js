@@ -1,167 +1,128 @@
+const pollInterval = 5000;
+const telemetry = document.getElementById("telemetry");
+
 function updateText(id, value) {
   const element = document.getElementById(id);
-  if (!element) {
-    return;
-  }
-  element.textContent = value ?? "";
+  const text = String(value ?? "—");
+  if (element && element.textContent !== text) element.textContent = text;
 }
 
-function setActiveTab(tabName, updateUrl = true) {
-  const tabs = document.querySelectorAll("[data-tab-target]");
-  const panels = document.querySelectorAll("[data-tab-panel]");
-  const activeTab = tabName === "settings" ? "settings" : "dashboard";
-
-  tabs.forEach((tab) => {
-    const isActive = tab.dataset.tabTarget === activeTab;
-    tab.classList.toggle("is-active", isActive);
-    tab.setAttribute("aria-selected", isActive ? "true" : "false");
-  });
-
-  panels.forEach((panel) => {
-    panel.classList.toggle("is-active", panel.dataset.tabPanel === activeTab);
-  });
-
-  if (!updateUrl) {
-    return;
-  }
-
-  const url = new URL(window.__BLAZEGATE_INDEX_URL__ || window.location.href, window.location.origin);
-  if (activeTab === "settings") {
-    url.searchParams.set("tab", "settings");
-  } else {
-    url.searchParams.delete("tab");
-  }
-  window.history.replaceState({}, "", url);
-}
-
-function initTabs() {
-  const tabs = document.querySelectorAll("[data-tab-target]");
-  if (!tabs.length) {
-    return;
-  }
-
-  tabs.forEach((tab) => {
-    tab.addEventListener("click", () => {
-      setActiveTab(tab.dataset.tabTarget);
-    });
-  });
-
-  const urlTab = new URL(window.location.href).searchParams.get("tab");
-  const markupTab = document.querySelector("[data-tab-target].is-active")?.dataset.tabTarget;
-  setActiveTab(urlTab || markupTab, false);
+function makeElement(tag, text, className) {
+  const node = document.createElement(tag);
+  if (text != null) node.textContent = text;
+  if (className) node.className = className;
+  return node;
 }
 
 function renderClients(clients) {
   const body = document.getElementById("client-table-body");
-  if (!body) {
-    return;
-  }
-
-  if (!clients.length) {
-    body.innerHTML = '<tr class="empty-row"><td colspan="7">No hotspot clients are visible yet.</td></tr>';
-    return;
-  }
-
-  body.innerHTML = clients.map((client) => `
-    <tr>
-      <td>
-        <strong>${escapeHtml(client.display_name)}</strong>
-        <span class="table-sub">${escapeHtml(client.mac)}</span>
-      </td>
-      <td>${escapeHtml(client.ip || "Unknown")}</td>
-      <td>
-        <span class="table-badge ${client.connected ? "table-badge-live" : "table-badge-idle"}">
-          ${client.connected ? "Associated" : "Lease only"}
-        </span>
-      </td>
-      <td>${escapeHtml(client.signal_label || "Unknown")}</td>
-      <td>${escapeHtml(client.rx_label || "Unavailable")}</td>
-      <td>${escapeHtml(client.tx_label || "Unavailable")}</td>
-      <td>${escapeHtml(client.lease_remaining_label || "Unknown")}</td>
-    </tr>
-  `).join("");
-}
-
-function renderLogs(lines) {
-  const logBox = document.getElementById("log-lines");
-  if (!logBox) {
-    return;
-  }
-  logBox.textContent = lines.length ? lines.join("\n") : "No dashboard launch log yet.";
-}
-
-function applyRunningState(running) {
-  document.body.dataset.gatewayState = running ? "running" : "stopped";
-
-  const statusPill = document.getElementById("status-pill");
-  if (statusPill) {
-    statusPill.textContent = running ? "Running" : "Stopped";
-    statusPill.classList.toggle("pill-live", running);
-    statusPill.classList.toggle("pill-idle", !running);
-  }
-
-  const beacon = document.getElementById("status-beacon");
-  if (beacon) {
-    beacon.classList.toggle("is-live", running);
-    beacon.classList.toggle("is-idle", !running);
-  }
-
-  const chip = document.getElementById("gateway-stat-chip");
-  if (chip) {
-    chip.textContent = running ? "Running" : "Stopped";
-    chip.classList.toggle("stat-chip-live", running);
-    chip.classList.toggle("stat-chip-idle", !running);
-  }
-
-  updateText("control-status-label", running ? "Gateway running" : "Gateway stopped");
-  updateText("control-runtime-state", running ? "Running" : "Stopped");
-}
-
-function escapeHtml(value) {
-  return String(value)
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("'", "&#039;");
-}
-
-function applySnapshot(snapshot) {
-  updateText("stat-status", snapshot.running ? "Running" : "Stopped");
-  updateText("stat-pid", snapshot.pid || "None");
-  updateText("stat-connected", snapshot.connected_count);
-  updateText("stat-leases", snapshot.lease_count);
-  updateText("telemetry-leases", snapshot.lease_count);
-  updateText("stat-gateway", snapshot.gateway);
-  updateText("stat-interface", snapshot.interface);
-  updateText("stat-egress", snapshot.egress_interface);
-  updateText("stat-uptime", snapshot.uptime_label);
-  updateText("stat-mode", snapshot.mode_label);
-  updateText("traffic-ap-name", snapshot.traffic.ap.interface);
-  updateText("traffic-ap-rx", snapshot.traffic.ap.rx_label);
-  updateText("traffic-ap-tx", snapshot.traffic.ap.tx_label);
-  updateText("traffic-egress-name", snapshot.traffic.egress.interface);
-  updateText("traffic-egress-rx", snapshot.traffic.egress.rx_label);
-  updateText("traffic-egress-tx", snapshot.traffic.egress.tx_label);
-
-  applyRunningState(Boolean(snapshot.running));
-  renderClients(snapshot.clients || []);
-  renderLogs(snapshot.logs || []);
-}
-
-async function pollStatus() {
-  try {
-    const response = await fetch("/api/status", { headers: { Accept: "application/json" } });
-    if (!response.ok) {
-      return;
+  if (!body) return;
+  const rows = document.createDocumentFragment();
+  for (const client of clients) {
+    const row = makeElement("tr");
+    const name = makeElement("th", client.display_name);
+    name.scope = "row";
+    name.append(makeElement("small", client.mac, "table-sub"));
+    const state = makeElement("td");
+    const badge = makeElement("span", client.connected ? "Associated" : "Lease only", "table-badge");
+    badge.dataset.running = String(Boolean(client.connected));
+    state.append(badge);
+    row.append(name, makeElement("td", client.ip || "Unknown"), state);
+    for (const value of [client.signal_label, client.rx_label, client.tx_label, client.lease_remaining_label]) {
+      row.append(makeElement("td", value || "—"));
     }
-    const snapshot = await response.json();
-    applySnapshot(snapshot);
-  } catch (_error) {
-    // Keep the existing UI state if polling fails.
+    rows.append(row);
+  }
+  if (!clients.length) {
+    const row = makeElement("tr", null, "empty-row");
+    const cell = makeElement("td", "No hotspot clients are visible yet.");
+    cell.colSpan = 7;
+    row.append(cell);
+    rows.append(row);
+  }
+  body.replaceChildren(rows);
+}
+
+let previousClients;
+let previousWarnings;
+function applySnapshot(snapshot) {
+  const pill = document.getElementById("status-pill");
+  const status = snapshot.runtime_status ?? (snapshot.running ? "Running" : "Stopped");
+  pill.dataset.running = String(status === "Running");
+  updateText("status-pill", status);
+  for (const [field, value] of Object.entries({
+    mode: snapshot.mode_label,
+    gateway: snapshot.gateway,
+    uptime: snapshot.uptime_label,
+    connected: snapshot.connected_count,
+    leases: snapshot.lease_count,
+    "client-count": snapshot.client_count,
+    ssid: snapshot.ssid || "—",
+    interface: snapshot.interface,
+    egress: snapshot.egress_interface,
+    pid: snapshot.pid,
+    config: snapshot.config_valid ? "Valid" : "Needs attention",
+  })) updateText(`stat-${field}`, value);
+
+  for (const key of ["ap", "egress"]) {
+    updateText(`traffic-${key}-rx`, snapshot.traffic?.[key]?.rx_label);
+    updateText(`traffic-${key}-tx`, snapshot.traffic?.[key]?.tx_label);
+  }
+  updateText("log-lines", snapshot.logs.length ? snapshot.logs.join("\n") : "No dashboard launch log yet.");
+
+  const clientsKey = JSON.stringify(snapshot.clients);
+  if (clientsKey !== previousClients) {
+    renderClients(snapshot.clients);
+    previousClients = clientsKey;
+  }
+  const warningsKey = JSON.stringify(snapshot.warnings);
+  if (warningsKey !== previousWarnings) {
+    const notices = snapshot.warnings.map((message) => {
+      const node = makeElement("div", null, "notice");
+      node.append(makeElement("strong", "Warning"), document.createTextNode(` ${message}`));
+      return node;
+    });
+    document.getElementById("status-warnings").replaceChildren(...notices);
+    previousWarnings = warningsKey;
   }
 }
 
-initTabs();
-applySnapshot(window.__BLAZEGATE_SNAPSHOT__ || {});
-window.setInterval(pollStatus, 5000);
+let pollTimer;
+let polling = false;
+async function pollStatus() {
+  if (document.hidden || polling) return;
+  polling = true;
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), 8000);
+  try {
+    const response = await fetch(document.body.dataset.statusUrl, {
+      headers: { Accept: "application/json" }, cache: "no-store", signal: controller.signal,
+    });
+    if (!response.ok) throw new Error("Status request failed");
+    const snapshot = await response.json();
+    if (typeof snapshot?.running !== "boolean" ||
+        ![snapshot.clients, snapshot.logs, snapshot.warnings].every(Array.isArray)) {
+      throw new Error("Invalid status response");
+    }
+    applySnapshot(snapshot);
+    if (telemetry) telemetry.dataset.stale = "false";
+    updateText("telemetry", "Live · refreshes every 5s");
+  } catch {
+    if (telemetry) telemetry.dataset.stale = "true";
+    updateText("telemetry", "Refresh failed · showing last known status");
+  } finally {
+    window.clearTimeout(timeout);
+    polling = false;
+    if (!document.hidden) pollTimer = window.setTimeout(pollStatus, pollInterval);
+  }
+}
+
+document.addEventListener("visibilitychange", () => {
+  window.clearTimeout(pollTimer);
+  if (!document.hidden) pollStatus();
+});
+pollTimer = window.setTimeout(pollStatus, pollInterval);
+
+document.querySelector(".advanced-block")?.addEventListener("invalid", (event) => {
+  event.currentTarget.open = true;
+}, true);

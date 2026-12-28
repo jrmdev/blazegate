@@ -297,7 +297,7 @@ def print_summary(category_results):
 
 
 def run_tests(dot_file: str = "dot.txt", doh_file: str = "doh.txt",
-              udp_file: str = "udp-au.txt", domain: str = "example.com",
+              udp_file: str = "udp.txt", domain: str = "example.com",
               threads: int = 32):
     threads = max(1, threads)
     emit(f"{BOLD}DNS Resolver Tester — looking up {domain}{RESET}\n")
@@ -370,7 +370,7 @@ def run_tests(dot_file: str = "dot.txt", doh_file: str = "doh.txt",
 if __name__ == "__main__":
     import argparse
 
-    parser = argparse.ArgumentParser(description="Test DoT and DoH DNS resolvers.")
+    parser = argparse.ArgumentParser(description="Test DoT, DoH, and UDP DNS resolvers.")
     parser.add_argument("--dot",    default="dot.txt",     help="Path to DoT resolver list (default: dot.txt)")
     parser.add_argument("--doh",    default="doh.txt",     help="Path to DoH resolver list (default: doh.txt)")
     parser.add_argument("--udp",    default="udp.txt",  help="Path to UDP resolver list (default: udp.txt)")
